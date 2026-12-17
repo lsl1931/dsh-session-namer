@@ -44,10 +44,50 @@ try {
 	fail('导入 ' + target + ' 失败：' + String(error?.message ?? error))
 }
 if (typeof module.apply !== 'function') fail('缺少 apply 导出')
-if (!Array.isArray(module.inject) || module.inject.includes('webServer') === false) fail('缺少 webServer 注入')
-if (!module.inject.includes('connection')) fail('inject 必须声明 connection（路由自带信任围栏）')
+if (!Array.isArray(module.inject) || module.inject.includes('connection') === false) fail('缺少 connection 注入')
+if (module.inject.includes('webServer')) fail('应通过 connection.fetch 注册，不应再直接依赖 webServer')
 const { humanMessageOf, humanMessagesOf, fitMessages, DEFAULTS, ROUTE } = module.__test ?? {}
 if (humanMessageOf === undefined) fail('缺少 __test 导出')
+
+/**
+ * DSH 0.3 的共享 Fetch 路由注册桩：只提供 connection.fetch.register。
+ * 故意不提供 webServer 和已移除的 connection.requestRejection，旧写法会立刻失败。
+ */
+function makeRegistry() {
+	const routes = new Map()
+	return {
+		routes,
+		connection: {
+			fetch: {
+				register(route) {
+					if (routes.has(route.path)) throw new Error('duplicate fake fetch route ' + route.path)
+					routes.set(route.path, route)
+					return () => routes.delete(route.path)
+				},
+			},
+		},
+	}
+}
+
+/** 像宿主载体一样把请求交给已注册的 Fetch handler，并解析 JSON 响应。 */
+async function requestOn(route, method, path, body) {
+	const init = { method }
+	if (body !== undefined) {
+		init.headers = { 'content-type': 'application/json' }
+		init.body = body
+	}
+	const response = await route.fetch(new Request('http://dsh-session-namer.test' + path, init))
+	const text = await response.text()
+	let json = null
+	if (text !== '') {
+		try {
+			json = JSON.parse(text)
+		} catch {
+			json = null
+		}
+	}
+	return { status: response.status, headers: response.headers, text, json }
+}
 
 // ---- 2) 人类消息采集规则（与 dsh-session-title 一致）
 const userEvent = (seq, text, kind = 'user') => ({
@@ -121,7 +161,7 @@ if (!spreadSeqs.includes(59)) fail('长会话应带上最后一条')
 if (!spreadSeqs.some((seq) => seq > 0 && seq < 59)) fail('长会话应至少采样一条中段消息: ' + spreadSeqs.join(','))
 
 // ---- 4) 默认配置过官方校验（仅当本进程能解析到官方包时才跑）
-if (ROUTE !== '/dsh-session-namer/name') fail('路由不符: ' + ROUTE)
+if (ROUTE !== '/api/dsh-session-namer/name') fail('路由不符（必须走宿主鉴权的共享 /api 通道）: ' + ROUTE)
 let officialEntry = null
 for (const base of [target, join(here, 'package.json')]) {
 	try {
@@ -186,8 +226,8 @@ if (DEFAULTS_REF.maxTitleWidth !== 36) fail('默认 maxTitleWidth 应为 36，�
 // 输出预算不是标题长度：推理型路由会先花 100~160 个 thinking token，160 会被吃光。
 if (DEFAULTS_REF.maxOutputTokens !== 1024) fail('默认 maxOutputTokens 应为 1024，实际 ' + DEFAULTS_REF.maxOutputTokens)
 
-// ---- 6) 异步路由流程：POST 立刻发 jobId -> GET 轮询（用假 ctx，不依赖运行中的服务器）
-let handler = null
+// ---- 6) 异步路由流程：注册到共享 /api Fetch 通道，POST 立刻发 jobId -> GET 轮询
+const registry = makeRegistry()
 const renameCalls = []
 const session = {
 	id: 'live',
@@ -197,16 +237,10 @@ const session = {
 	requestHeader: () => undefined,
 }
 const fakeCtx = {
-	connection: { requestRejection: () => undefined },
+	connection: registry.connection,
 	effect: (fn) => {
 		fn()
 		return () => {}
-	},
-	webServer: {
-		register: (route) => {
-			handler = route.handler
-			return () => {}
-		},
 	},
 	sessions: { get: (id) => (id === 'live' ? session : undefined) },
 	sessionTitle: { rename: (_session, title) => renameCalls.push(title) },
@@ -214,46 +248,20 @@ const fakeCtx = {
 	logger: { info: () => {}, warn: () => {} },
 }
 module.apply(fakeCtx)
-if (handler === null) fail('apply 没有注册路由')
+if (registry.routes.size !== 1) fail('apply 应恰好注册一条 Fetch 路由，实际 ' + registry.routes.size)
+const route = registry.routes.get(ROUTE)
+if (route === undefined) fail('apply 没有注册 ' + ROUTE)
+if (typeof route.fetch !== 'function') fail('Fetch 路由缺少 fetch handler')
+if (route.requestBody !== 'buffered') fail('POST 有 JSON 请求体，requestBody 应为 buffered')
+if (!Array.isArray(route.methods) || route.methods.join(',') !== 'GET,POST') {
+	fail('Fetch 路由应声明 GET,POST，实际 ' + JSON.stringify(route.methods))
+}
 
-const call = (method, url, body) =>
-	new Promise((resolve, reject) => {
-		const req = {
-			method,
-			url,
-			on(event, callback) {
-				if (event === 'data' && body !== undefined) callback(Buffer.from(body))
-				if (event === 'end') callback()
-				return req
-			},
-			destroy() {},
-		}
-		const res = {
-			writeHead(status, headers) {
-				this.statusCode = status
-				this.headers = headers
-				return this
-			},
-			end(chunk) {
-				const text = chunk ?? ''
-				let json = null
-				try {
-					json = JSON.parse(text)
-				} catch (error) {
-					reject(new Error(`响应不是 JSON: ${text}`))
-					return
-				}
-				resolve({ status: this.statusCode, json })
-			},
-		}
-		Promise.resolve(handler(req, res)).catch(reject)
-	})
-
-const started = await call('POST', ROUTE, JSON.stringify({ sessionId: 'live' }))
+const started = await requestOn(route, 'POST', ROUTE, JSON.stringify({ sessionId: 'live' }))
 if (started.status !== 202 || started.json.ok !== true) fail(`POST 应立刻返回 202 + ok，实际 ${JSON.stringify(started)}`)
 if (typeof started.json.jobId !== 'string' || started.json.jobId.length === 0) fail('POST 没有返回 jobId')
 
-const polled = await call('GET', `${ROUTE}?jobId=${encodeURIComponent(started.json.jobId)}`)
+const polled = await requestOn(route, 'GET', `${ROUTE}?jobId=${encodeURIComponent(started.json.jobId)}`)
 if (polled.status !== 200) fail(`GET 轮询应返回 200，实际 ${polled.status}`)
 if (polled.json.status !== 'running' && polled.json.status !== 'error') {
 	fail(`轮询状态应为 running/error，实际 ${JSON.stringify(polled.json)}`)
@@ -261,11 +269,15 @@ if (polled.json.status !== 'running' && polled.json.status !== 'error') {
 if (polled.json.status === 'error' && typeof polled.json.error !== 'string') fail('失败状态必须带 error 文本')
 if (renameCalls.length > 0) fail('假 llm 下不应该真的改名')
 
-const unknown = await call('GET', `${ROUTE}?jobId=nope`)
+const unknown = await requestOn(route, 'GET', `${ROUTE}?jobId=nope`)
 if (unknown.status !== 404) fail(`未知 jobId 应 404，实际 ${unknown.status}`)
-const wrongMethod = await call('DELETE', ROUTE)
+const wrongMethod = await requestOn(route, 'DELETE', ROUTE)
 if (wrongMethod.status !== 405) fail(`非 POST/GET 应 405，实际 ${wrongMethod.status}`)
-const deadSession = await call('POST', ROUTE, JSON.stringify({ sessionId: 'missing' }))
+const badJson = await requestOn(route, 'POST', ROUTE, '{')
+if (badJson.status !== 400 || badJson.json?.ok !== false) {
+	fail(`坏 JSON 应返回带说明的 400 JSON，实际 ${JSON.stringify(badJson)}`)
+}
+const deadSession = await requestOn(route, 'POST', ROUTE, JSON.stringify({ sessionId: 'missing' }))
 if (deadSession.status !== 404) fail(`非活跃会话应 404，实际 ${deadSession.status}`)
 
 // 只有图片、没有文字的人类消息 -> 409，且错误文案必须短到能塞进顶栏 pill。
@@ -284,57 +296,19 @@ const imageOnly = {
   requestHeader: () => undefined,
 }
 fakeCtx.sessions.get = (id) => (id === 'live' ? session : id === 'image-only' ? imageOnly : undefined)
-const imageOnlyCall = await call('POST', ROUTE, JSON.stringify({ sessionId: 'image-only' }))
+const imageOnlyCall = await requestOn(route, 'POST', ROUTE, JSON.stringify({ sessionId: 'image-only' }))
 if (imageOnlyCall.status !== 409) fail(`纯图片会话应 409，实际 ${imageOnlyCall.status}`)
 if (imageOnlyCall.json.code !== 'no-human-message') fail(`409 应带 code=no-human-message，实际 ${JSON.stringify(imageOnlyCall.json)}`)
 if (String(imageOnlyCall.json.error).length > 12) fail(`409 文案太长，会撑爆顶栏 pill: ${imageOnlyCall.json.error}`)
 
-// ---- 6b) 信任围栏：路由不在 /api 下，必须自己对每个请求过闸
-let fencedHandler = null
-let fenceCalls = 0
-const fencedCtx = {
-	...fakeCtx,
-	connection: { requestRejection: () => { fenceCalls += 1; return 401 } },
-	webServer: { register: (route) => { fencedHandler = route.handler; return () => {} } },
-	sessions: { get: () => { throw new Error('围栏拒绝时不应查询会话') } },
+// ---- 6b) DSH 0.3 契约回归：没有已删除的 requestRejection、没有 webServer 也能挂载；
+// 路由只注册在宿主 /api 的 Fetch 通道里，由宿主先鉴权再进入 handler。
+if (fakeCtx.connection.requestRejection !== undefined) fail('测试桩不应提供已移除的 requestRejection')
+if (fakeCtx.webServer !== undefined) fail('测试桩不应提供 webServer，确保插件不依赖旧路由')
+if (!ROUTE.startsWith('/api/')) fail('路由必须位于共享 /api 通道下，才能由桌面壳与 Web 载体统一准入')
+if (Object.keys(route).some((key) => /auth|anonymous|reject/i.test(key))) {
+	fail('connection.fetch 路由应由宿主统一准入，不应自行声明 auth 或拒绝逻辑')
 }
-module.apply(fencedCtx)
-if (fencedHandler === null) fail('apply 没有注册路由（围栏用例）')
-
-const callFenced = (method, url, body) =>
-	new Promise((resolve, reject) => {
-		const req = {
-			method,
-			url,
-			headers: {},
-			on(event, callback) {
-				if (event === 'data' && body !== undefined) callback(Buffer.from(body))
-				if (event === 'end') callback()
-				return req
-			},
-			destroy() {},
-		}
-		const res = {
-			statusCode: 0,
-			body: undefined,
-			writeHead(status) {
-				this.statusCode = status
-				return this
-			},
-			end(chunk) {
-				this.body = chunk
-				resolve({ status: this.statusCode, body: this.body })
-			},
-		}
-		Promise.resolve(fencedHandler(req, res)).catch(reject)
-	})
-
-const fencedGet = await callFenced('GET', ROUTE)
-if (fencedGet.status !== 401) fail('GET 未过围栏时应返回 401，实际 ' + fencedGet.status)
-if (fencedGet.body !== undefined) fail('围栏拒绝时不应带响应体')
-const fencedPost = await callFenced('POST', ROUTE, JSON.stringify({ sessionId: 'live' }))
-if (fencedPost.status !== 401) fail('POST 未过围栏时应返回 401，实际 ' + fencedPost.status)
-if (fenceCalls < 2) fail('GET 与 POST 都必须经过围栏，实际调用 ' + fenceCalls + ' 次')
 
 // ---- 6c) DSH >= 0.2.1 的共享策略：executeSessionTitleLlm 全流程
 const { titleFromResponse, frameMessages, systemPrompt, MODERN_TITLE_LLM } = module.__test
@@ -361,7 +335,7 @@ if (!anchoredPrompt.includes('exactly unchanged')) fail('有当前标题时应�
 const framed = frameMessages({ humanMessages: [{ seq: 1, text: 'hi' }] })
 if (!framed.includes('JSON object') || !framed.includes('"seq":1')) fail('输入 framing 应把载荷框成 JSON 对象')
 
-let modernHandler = null
+const modernRegistry = makeRegistry()
 const modernRenames = []
 let captured = null
 const assistantEvent = (seq, text) => ({
@@ -383,12 +357,11 @@ const modernSession = {
 	append: () => {},
 }
 const modernCtx = {
-	connection: { requestRejection: () => undefined },
+	connection: modernRegistry.connection,
 	effect: (fn) => {
 		fn()
 		return () => {}
 	},
-	webServer: { register: (route) => { modernHandler = route.handler; return () => {} } },
 	sessions: { get: (id) => (id === 'modern' ? modernSession : undefined) },
 	sessionTitle: {
 		get: () => ({ title: '旧标题', source: { kind: 'provider' } }),
@@ -410,44 +383,16 @@ const modernCtx = {
 	},
 }
 module.apply(modernCtx)
-if (modernHandler === null) fail('新版路径 apply 没有注册路由')
+const modernRoute = modernRegistry.routes.get(ROUTE)
+if (modernRoute === undefined) fail('新版路径 apply 没有注册路由')
 
-const requestOn = (targetHandler, method, url, body) =>
-	new Promise((resolve, reject) => {
-		const req = {
-			method,
-			url,
-			on(event, callback) {
-				if (event === 'data' && body !== undefined) callback(Buffer.from(body))
-				if (event === 'end') callback()
-				return req
-			},
-			destroy() {},
-		}
-		const res = {
-			writeHead(status) {
-				this.statusCode = status
-				return this
-			},
-			end(chunk) {
-				const text = chunk ?? ''
-				try {
-					resolve({ status: this.statusCode, json: JSON.parse(text) })
-				} catch {
-					reject(new Error('新版路径响应不是 JSON: ' + text))
-				}
-			},
-		}
-		Promise.resolve(targetHandler(req, res)).catch(reject)
-	})
-
-const startedModern = await requestOn(modernHandler, 'POST', ROUTE, JSON.stringify({ sessionId: 'modern' }))
+const startedModern = await requestOn(modernRoute, 'POST', ROUTE, JSON.stringify({ sessionId: 'modern' }))
 if (startedModern.status !== 202 || typeof startedModern.json.jobId !== 'string') {
 	fail('新版路径 POST 应立刻返回 202 + jobId，实际 ' + JSON.stringify(startedModern))
 }
 let done = null
 for (let attempt = 0; attempt < 50; attempt += 1) {
-	const polledModern = await requestOn(modernHandler, 'GET', `${ROUTE}?jobId=${encodeURIComponent(startedModern.json.jobId)}`)
+	const polledModern = await requestOn(modernRoute, 'GET', `${ROUTE}?jobId=${encodeURIComponent(startedModern.json.jobId)}`)
 	if (polledModern.json.status === 'done' || polledModern.json.status === 'error') {
 		done = polledModern.json
 		break
@@ -492,15 +437,14 @@ const failSession = {
 	snapshotEvents: () => [userEvent(1, 'hi')],
 	requestHeader: () => ({ config: { provider: 'tx', model: 'm' } }),
 }
-let failHandler = null
+const failRegistry = makeRegistry()
 const failRoutes = []
 const failCtx = {
-	connection: { requestRejection: () => undefined },
+	connection: failRegistry.connection,
 	effect: (fn) => {
 		fn()
 		return () => {}
 	},
-	webServer: { register: (route) => { failHandler = route.handler; return () => {} } },
 	sessions: { get: (id) => (id === 'fail' ? failSession : undefined) },
 	sessionTitle: { rename: () => fail('失败路径不应改名') },
 	logger: { info: () => {}, warn: () => {} },
@@ -512,10 +456,12 @@ const failCtx = {
 	},
 }
 module.apply(failCtx)
-const failStarted = await requestOn(failHandler, 'POST', ROUTE, JSON.stringify({ sessionId: 'fail' }))
+const failRoute = failRegistry.routes.get(ROUTE)
+if (failRoute === undefined) fail('失败路径 apply 没有注册路由')
+const failStarted = await requestOn(failRoute, 'POST', ROUTE, JSON.stringify({ sessionId: 'fail' }))
 let failResult = null
 for (let attempt = 0; attempt < 50; attempt += 1) {
-	const polled = await requestOn(failHandler, 'GET', `${ROUTE}?jobId=${encodeURIComponent(failStarted.json.jobId)}`)
+	const polled = await requestOn(failRoute, 'GET', `${ROUTE}?jobId=${encodeURIComponent(failStarted.json.jobId)}`)
 	if (polled.json.status !== 'running') {
 		failResult = polled.json
 		break
@@ -532,12 +478,12 @@ if (String(failResult.error).includes('deepseek-official')) {
 if (failRoutes.length !== 1) fail('默认只应尝试会话路由一次，实际 ' + failRoutes.length)
 
 // 显式配置兜底时才打第二条路由
-let fbHandler = null
+const fbRegistry = makeRegistry()
 const fbRoutes = []
 const fbRenames = []
 const fbCtx = {
 	...failCtx,
-	webServer: { register: (route) => { fbHandler = route.handler; return () => {} } },
+	connection: fbRegistry.connection,
 	sessionTitle: { rename: (_session, title) => fbRenames.push(title) },
 	llm: {
 		__stubTitleCall: (input) => {
@@ -549,10 +495,12 @@ const fbCtx = {
 	},
 }
 module.apply(fbCtx, { fallbackProvider: 'fp', fallbackModel: 'fm' })
-const fbStarted = await requestOn(fbHandler, 'POST', ROUTE, JSON.stringify({ sessionId: 'fail' }))
+const fbRoute = fbRegistry.routes.get(ROUTE)
+if (fbRoute === undefined) fail('兜底路径 apply 没有注册路由')
+const fbStarted = await requestOn(fbRoute, 'POST', ROUTE, JSON.stringify({ sessionId: 'fail' }))
 let fbResult = null
 for (let attempt = 0; attempt < 50; attempt += 1) {
-	const polled = await requestOn(fbHandler, 'GET', `${ROUTE}?jobId=${encodeURIComponent(fbStarted.json.jobId)}`)
+	const polled = await requestOn(fbRoute, 'GET', `${ROUTE}?jobId=${encodeURIComponent(fbStarted.json.jobId)}`)
 	if (polled.json.status !== 'running') {
 		fbResult = polled.json
 		break
@@ -616,7 +564,11 @@ const buttonLabel = () => {
 	const element = renderButton()
 	return (Array.isArray(element.children) ? element.children : [element.children]).join('')
 }
-const reply = (status, body) => () => Promise.resolve({ status, text: () => Promise.resolve(JSON.stringify(body)) })
+const fetchedUrls = []
+const reply = (status, body) => (url) => {
+	fetchedUrls.push(String(url))
+	return Promise.resolve({ status, text: () => Promise.resolve(JSON.stringify(body)) })
+}
 const originalWarn = console.warn
 console.warn = () => {}
 try {
@@ -630,6 +582,9 @@ try {
 	renderButton().props.onClick()
 	await new Promise((resolve) => setTimeout(resolve, 30))
 	if (buttonLabel() !== '失败：boom') fail(`未知错误应原样显示: ${buttonLabel()}`)
+	if (fetchedUrls.length !== 2 || fetchedUrls.some((url) => url !== '/api/dsh-session-namer/name')) {
+		fail('client 必须通过共享 /api 通道请求，实际: ' + JSON.stringify(fetchedUrls))
+	}
 } finally {
 	console.warn = originalWarn
 	delete globalThis.document
@@ -665,5 +620,5 @@ if (checkInstalled) {
 	}
 }
 
-console.log('[ok] 消息采集、字节裁剪、标题收窄、围栏、POST->jobId->轮询流程、新版共享策略、client 文案映射全部通过')
+console.log('[ok] 消息采集、字节裁剪、标题收窄、共享 /api Fetch 路由、POST->jobId->轮询流程、新版共享策略、client 文案映射全部通过')
 console.log('     ' + target)

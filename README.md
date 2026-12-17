@@ -6,14 +6,16 @@ DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用*
 ## 它做了什么
 
 - **客户端**（`lib/client.js`）：往官方插槽 `conversation.session.header.utilities` 注册一个按钮；
-  点击时 `POST /dsh-session-namer/name {sessionId}` 拿 `jobId`，然后每 700ms 轮询
-  `GET /dsh-session-namer/name?jobId=…` 直到拿到标题；按钮上显示「总结中… / 已重命名：xxx / 失败：…」。
+  点击时 `POST /api/dsh-session-namer/name {sessionId}` 拿 `jobId`，然后每 700ms 轮询
+  `GET /api/dsh-session-namer/name?jobId=…` 直到拿到标题；按钮上显示「总结中… / 已重命名：xxx / 失败：…」。
 - **宿主**（`lib/index.js`）：POST 只做参数与会话校验后**立刻返回 202 + jobId**，总结在后台跑，
   结果写进内存 job（保留 10 分钟，懒清理）。
-  - **信任围栏**：路由不在 `/api` 下，所以每个请求（POST 与 GET）都先过
-    `ctx.connection.requestRejection()`；被拒时用宿主给的状态码回包且不带 body。
-    这也是 `inject` 里必须声明 `connection` 的原因——没有这道闸，任何能到达该端口的
-    本地页面都能改名一个活会话。
+  - **鉴权与桌面兼容**：不再自己调用 `ctx.connection.requestRejection()`（DSH 0.2.2-rc.2 已删除它；
+    继续调用会在宿主 handler 里抛异常，被 webServer 统一回成裸 `HTTP 400`，且请求到不了命名逻辑）。
+    现在用 `ctx.connection.fetch.register()` 把唯一的精确路由挂在共享 `/api` 通道下（GET/POST，
+    `requestBody: "buffered"`），由桌面壳或 Web 载体在进入 handler 前统一检查来源、凭据和 Peer。
+    桌面版页面从 `dsh-app://` 提供，普通相对路径到不了 Host；`/api` 下的精确 Fetch 路由由桌面壳
+    直接分发，所以按钮不会再收到之前那种不带 JSON 的 `HTTP 400`。
   - 为什么分两步：总结要 1~5 秒，一次 POST 等到结果的话，响应会在回程被中间层切断
     （客户端报 `Response incomplete: length`）。分成"立刻返回 + 轮询"就没有这个窗口了。
   - 总结内容：读该会话的人类消息（规则与 `dsh-session-title` 一致），在字节预算内选取子集：
@@ -88,22 +90,23 @@ node selftest-session-namer.mjs --installed   # 额外把构建产物与 profile
 
 `lib/index.js` 顶层 import 的 `@deepseek-ai/dsh-session-title-llm` 由宿主的 Loader 在运行时
 解析，普通 node 进程解析不到，所以自检用 `selftest/stub-framework.mjs` 挂了一个解析桩——
-桩只在自检里生效，不进入运行时。桩**镜像 DSH 0.2.1 的真实契约**（严格的
-`resolveSessionTitleLlmConfig` + `executeSessionTitleLlm`），所以插件要是退回旧 API 写法，
-自检会立刻失败。官方配置校验（`resolveSessionTitleLlmConfig`）在解析不到官方包时会 SKIP
-而不是失败。
+桩只在自检里生效，不进入运行时。桩**镜像新版 DSH 的真实契约**（严格的
+`resolveSessionTitleLlmConfig` + `executeSessionTitleLlm`），路由测试桩只提供
+`connection.fetch.register`、不提供 `webServer` 和已移除的 `requestRejection`；
+所以退回旧写法会在自检里立刻失败。官方配置校验（`resolveSessionTitleLlmConfig`）在解析不到
+官方包时会 SKIP 而不是失败。
 
 ## 已知边界
 
 - **小输出预算会吃掉标题**：见配置一节的说明。模型把 `maxOutputTokens` 全花在
   thinking 上时，官方策略会以 `max-tokens` 结束、正文为空；现在默认 1024，并且
   失败信息会把每一次尝试（`session: …` / `fallback: …`）都带上，不再只报最后一条。
-- **DSH 版本契约**：DSH 0.2.1 把 `@deepseek-ai/dsh-session-title-llm` 的
-  `generateSessionTitleWithLlm()` 换成了 `executeSessionTitleLlm()`（prompt / framing /
-  推理档位改由调用方提供），并把 `resolveSessionTitleLlmConfig()` 改成**只接受执行控制字段**
-  （`maxInputBytes` / `maxOutputTokens` / `timeoutMs` / `provider` / `model`；再传
-  `targetWords` 会抛 `unknown config key`）。插件用命名空间导入 + 运行时分支同时适配两代：
-  新版自己拼 system / JSON framing / 推理档位，旧版继续走 `generateSessionTitleWithLlm()`。
+- **DSH 版本契约**：标题策略继续适配新旧两代（DSH 0.2.1 起
+  `generateSessionTitleWithLlm()` 换成 `executeSessionTitleLlm()`，
+  `resolveSessionTitleLlmConfig()` 只接受执行控制字段）。路由部分则必须使用支持
+  `ctx.connection.fetch.register()` 的 DSH（本版在运行中的 **DSH 0.3.0-rc.2** 上验证）；
+  旧 DSH 没有这个方法时会在加载时给出明确错误，不再表现成点击后只有 `HTTP 400`。
+  桌面端和 Web 端的 `/api` 路由由宿主统一转发并先做准入检查，插件不在 handler 内重复鉴权。
   如果宿主半在 ESM link 阶段失败（例如新版本删了一个导出），Loader 不会创建 fiber，
   client half 也就不会进 boot graph —— 表现是插件页组件显示「未运行」、顶栏按钮消失。
 - **助手侧信息是有界的**：标题输入里只带**最后一条**助手回复（最多 1.5KB）和最多 8 个工具名，
