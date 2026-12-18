@@ -6,8 +6,11 @@ DSH Web 插件：会话标题右侧加一个「总结命名」按钮 —— 用*
 ## 它做了什么
 
 - **客户端**（`lib/client.js`）：往官方插槽 `conversation.session.header.utilities` 注册一个按钮；
-  点击时 `POST /api/dsh-session-namer/name {sessionId}` 拿 `jobId`，然后每 700ms 轮询
-  `GET /api/dsh-session-namer/name?jobId=…` 直到拿到标题；按钮上显示「总结中… / 已重命名：xxx / 失败：…」。
+  点击时 `POST api/dsh-session-namer/name {sessionId}` 拿 `jobId`，然后每 700ms 轮询
+  `GET api/dsh-session-namer/name?jobId=…` 直到拿到标题；按钮上显示「总结中… / 已重命名：xxx / 失败：…」。
+  路径是**不带前导斜杠的相对形式**（官方客户端同款，由 `document.baseURI` 解析）：
+  子路径部署（`--public-url http://host/dsh/`）下自动带上 `/dsh/` 前缀；绝对路径在这种
+  部署下会丢前缀而 404（0.1.5 的教训）。桌面壳（`dsh-app://app`）与根路径部署不受影响。
 - **宿主**（`lib/index.js`）：POST 只做参数与会话校验后**立刻返回 202 + jobId**，总结在后台跑，
   结果写进内存 job（保留 10 分钟，懒清理）。
   - **鉴权与桌面兼容**：不再自己调用 `ctx.connection.requestRejection()`（DSH 0.2.2-rc.2 已删除它；
@@ -104,7 +107,7 @@ node selftest-session-namer.mjs --installed   # 额外把构建产物与 profile
 - **DSH 版本契约**：标题策略继续适配新旧两代（DSH 0.2.1 起
   `generateSessionTitleWithLlm()` 换成 `executeSessionTitleLlm()`，
   `resolveSessionTitleLlmConfig()` 只接受执行控制字段）。路由部分则必须使用支持
-  `ctx.connection.fetch.register()` 的 DSH（本版在运行中的 **DSH 0.3.0-rc.2** 上验证）；
+  `ctx.connection.fetch.register()` 的 DSH（本版在运行中的 **DSH 0.3.0-rc.2/rc.3** 上验证）；
   旧 DSH 没有这个方法时会在加载时给出明确错误，不再表现成点击后只有 `HTTP 400`。
   桌面端和 Web 端的 `/api` 路由由宿主统一转发并先做准入检查，插件不在 handler 内重复鉴权。
   如果宿主半在 ESM link 阶段失败（例如新版本删了一个导出），Loader 不会创建 fiber，

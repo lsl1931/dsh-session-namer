@@ -582,8 +582,8 @@ try {
 	renderButton().props.onClick()
 	await new Promise((resolve) => setTimeout(resolve, 30))
 	if (buttonLabel() !== '失败：boom') fail(`未知错误应原样显示: ${buttonLabel()}`)
-	if (fetchedUrls.length !== 2 || fetchedUrls.some((url) => url !== '/api/dsh-session-namer/name')) {
-		fail('client 必须通过共享 /api 通道请求，实际: ' + JSON.stringify(fetchedUrls))
+	if (fetchedUrls.length !== 2 || fetchedUrls.some((url) => url !== 'api/dsh-session-namer/name')) {
+		fail('client 必须用官方同款相对路径请求共享 /api 通道（子路径部署靠 baseURI 补前缀），实际: ' + JSON.stringify(fetchedUrls))
 	}
 } finally {
 	console.warn = originalWarn
